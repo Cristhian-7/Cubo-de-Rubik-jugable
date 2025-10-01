@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<title>Rubik 3x3 - Con entorno HDR y fondo Starfield</title>
+<style>
+  /* Estilos básicos para cuerpo y HUD */
+  body { margin: 0; background: #000; overflow: hidden; font-family: Arial, sans-serif; color: #eee; }
+  #hud {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    background: rgba(0,0,0,0.5);
+    padding: 10px;
+    border-radius: 8px;
+    font-size: 14px;
+    z-index: 10;
+  }
+  #hud b { color: #ffd54f; }
+  #controls { margin-top: 8px; }
+  button { margin-right:6px; padding:6px 8px; border-radius:6px; border:none; cursor:pointer; }
+  #message { position: absolute; right: 12px; top: 12px; background: rgba(0,0,0,0.6); padding:8px 12px; border-radius:8px; display:none; z-index: 10; }
+</style>
+
+<!-- Librerías externas necesarias -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script> <!-- Three.js principal -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script> <!-- Control de cámara -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/geometries/RoundedBoxGeometry.js"></script> <!-- Geometría de caja redondeada -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script> <!-- Animaciones -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/RGBELoader.js"></script> <!-- Carga de texturas HDR -->
+</head>
+<body>
+<div id="hud">
+  <div><b>Rubik 3×3 — Jugable</b></div>
+  <div style="margin-top:6px;">
+    Teclas: <b>U</b> <b>D</b> <b>L</b> <b>R</b> <b>F</b> <b>B</b> <b>M (medio Y)</b> <b>N (medio X)</b> <b>V (medio Z)</b> — <small>Shift invierte</small>
+  </div>
+  <div id="controls">
+    <button id="scrambleBtn">Desarmar</button>
+    <button id="resetBtn">Reset</button>
+    <span style="margin-left:8px">Movimientos: <span id="moves">0</span></span>
+  </div>
+</div>
+<div id="message"></div>
+
+<script>
+(() => {
+  // ---------- Creación de la escena 3D ----------
+  const scene = new THREE.Scene();
+
+  // ---------- Fondo con efecto Starfield (campo de estrellas) ----------
+  const starCount = 1000; // Número de estrellas
+  const starGeometry = new THREE.BufferGeometry();
+  const positions = new Float32Array(starCount * 3); // 3 coordenadas por estrella (x, y, z)
+
+  // Se posicionan las estrellas aleatoriamente en un cubo alrededor de la cámara, con profundidad negativa
+  for(let i = 0; i < starCount; i++) {
+    positions[i*3] = (Math.random() - 0.5) * 100;      // X aleatorio entre -50 y 50
+    positions[i*3 + 1] = (Math.random() - 0.5) * 100;  // Y aleatorio entre -50 y 50
+    positions[i*3 + 2] = -Math.random() * 200;         // Z aleatorio entre 0 y -200 (hacia atrás)
+  }
+  starGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  
+  // Material para puntos blancos, tamaño pequeño y algo transparentes
+  const starMaterial = new THREE.PointsMaterial({
+    color: 0xffffff,
+    size: 0.5,
+    sizeAttenuation: true, // Hace que el tamaño cambie según la distancia
+    transparent: true,
+    opacity: 0.8,
+  });
+
+  // Crear objeto Points con geometría y material y agregarlo a la escena
+  const stars = new THREE.Points(starGeometry, starMaterial);
+  scene.add(stars);
+
+  // ---------- Cámara y renderer ----------
+  const camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 1000);
+  camera.position.set(5,5,6); // Posición inicial de la cámara
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true }); // Antialias para suavizar bordes
+  renderer.setSize(window.innerWidth, window.innerHeight); // Tamaño del renderizador
+  document.body.appendChild(renderer.domElement); // Añadir canvas al DOM
+
+  // Controles orbit para mover la cámara con el mouse
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true; // Suavizado del movimiento
+  controls.dampingFactor = 0.08;
+
+  // ---------- Luces ----------
+  scene.add(new THREE.AmbientLight(0xffffff, 0.6)); // Luz ambiental blanca suave
+  const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6); // Luz hemisférica (cielo y suelo)
+  scene.add(hemiLight);
+
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.4); // Luz direccional tipo sol
+  dirLight.position.set(5,8,5);
+  scene.add(dirLight);
+
+  // ---------- Variables para el cubo Rubik ----------
+  const N = 3; // Cubo 3x3x3
+  const spacing = 1.05; // Separación entre cubies
+  const offset = Math.floor(N/2); // Para centrar el cubo alrededor del origen
+  let cubies = []; // Array para almacenar las piezas pequeñas del cubo
+  let isRotating = false; // Flag para saber si hay una animación activa
+  let moveCount = 0; // Contador de movimientos realizados
+
+  // ---------- Colores de las caras ----------
+  const COLORS = {
+    right: 0xff0000,   // Rojo
+    left: 0xff8c00,    // Naranja
+    top: 0xffffff,     // Blanco
+    bottom: 0xffff00,  // Amarillo
+    front: 0x0000ff,   // Azul
+    back: 0x00ff00     // Verde
+  };
+
+  // ---------- Carga entorno HDR para iluminación realista y crea cubo ----------
+  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  pmremGenerator.compileEquirectangularShader();
+
+  new THREE.RGBELoader()
+    .setDataType(THREE.UnsignedByteType)
+    .load('https://cdn.jsdelivr.net/gh/mrdoob/three.js@r128/examples/textures/equirectangular/royal_esplanade_1k.hdr', (texture) => {
+      const envMap = pmremGenerator.fromEquirectangular(texture).texture;
+      scene.environment = envMap; // Entorno para reflejos
+      scene.background = envMap;  // Fondo HDR
+      texture.dispose();
+      pmremGenerator.dispose();
+
+      initCube();  // Inicializar cubo Rubik
+      animate();   // Iniciar animación
+    });
+
+  // ---------- Función para crear una "pieza" (cubie) del cubo ----------
+  function makeCubie(ix, iy, iz) {
+    // Geometría de cubo redondeado para mejor estética
+    const geom = new THREE.RoundedBoxGeometry(1, 1, 1, 3, 0.08);
+
+    // Material base oscuro con propiedades físicas para reflejos
+    const baseMaterial = new THREE.MeshPhysicalMaterial({
+      color: 0x111111,
+      metalness: 0.7,
+      roughness: 0.3,
+      clearcoat: 0.4,
+      clearcoatRoughness: 0.1,
+      envMapIntensity: 1.0,
+      reflectivity: 0.6,
+      envMap: scene.environment
+    });
+
+    // Creamos un array con 6 materiales, uno para cada cara del cubo
+    const mats = [
+      baseMaterial.clone(),
+      baseMaterial.clone(),
+      baseMaterial.clone(),
+      baseMaterial.clone(),
+      baseMaterial.clone(),
+      baseMaterial.clone()
+    ];
+
+    // Si la pieza está en un borde, le asignamos el color correspondiente a esa cara
+    if (ix === offset) mats[0] = new THREE.MeshPhysicalMaterial({ color: COLORS.right, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+    if (ix === -offset) mats[1] = new THREE.MeshPhysicalMaterial({ color: COLORS.left, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+    if (iy === offset) mats[2] = new THREE.MeshPhysicalMaterial({ color: COLORS.top, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+    if (iy === -offset) mats[3] = new THREE.MeshPhysicalMaterial({ color: COLORS.bottom, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+    if (iz === offset) mats[4] = new THREE.MeshPhysicalMaterial({ color: COLORS.front, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+    if (iz === -offset) mats[5] = new THREE.MeshPhysicalMaterial({ color: COLORS.back, metalness: 0.9, roughness: 0.15, clearcoat: 0.6, clearcoatRoughness: 0.05, envMap: scene.environment });
+
+    const mesh = new THREE.Mesh(geom, mats); // Crear mesh con geometría y materiales
+    mesh.position.set(ix * spacing, iy * spacing, iz * spacing); // Posicionar pieza
+    mesh.castShadow = true;
+    
+    // Guardamos posición inicial para resetear y para saber estado
+    mesh.userData.index = { ix, iy, iz };
+    mesh.userData.initialIndex = { ix, iy, iz };
+    mesh.userData.initialRotation = { x:0, y:0, z:0 };
+    return mesh;
+  }
+
+  // ---------- Grupo que contendrá todas las piezas del cubo ----------
+  const cubeGroup = new THREE.Group();
+  scene.add(cubeGroup);
+
+  // ---------- Función que inicializa el cubo creando todas las piezas ----------
+  function initCube() {
+    cubies = [];// Lista donde guardaremos todas las piezas individuales (cubies)
+    cubeGroup.clear(); // Limpiar el grupo por si ya había un cubo armado antes
+    // Recorremos en 3 dimensiones (x, y, z) para colocar cada cubito en su posición
+    for (let ix=-offset; ix<=offset; ix++){
+      for (let iy=-offset; iy<=offset; iy++){
+        for (let iz=-offset; iz<=offset; iz++){
+         //  Aquí se CREA cada pieza del cubo llamando a la función makeCubie
+          const c = makeCubie(ix,iy,iz);
+          // Aquí se AGREGA la pieza recién creada al grupo que forma el cubo completo
+          cubeGroup.add(c);
+           // Guardamos la pieza en el arreglo de cubies para poder manipularla después
+          cubies.push(c);
+        }
+      }
+    }
+  }
+
+  // ---------- Función para obtener coordenada real de la capa según índice ----------
+  function coordFromIndex(i){ return i * spacing; }
+
+  // ---------- Función para ajustar posición y rotación de una pieza a la "rejilla" ----------
+  function snapCubieToGrid(cubie){
+    // Redondea la posición para evitar errores de precisión
+    const rx = Math.round(cubie.position.x / spacing);
+    const ry = Math.round(cubie.position.y / spacing);
+    const rz = Math.round(cubie.position.z / spacing);
+    cubie.position.set(rx * spacing, ry * spacing, rz * spacing);
+
+    // Ajustar rotación a múltiplos exactos de 90 grados
+    const worldMat = cubie.matrixWorld.clone();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3();
+    worldMat.decompose(pos, quat, scl);
+
+    const e = new THREE.Euler().setFromQuaternion(quat);
+    e.x = Math.round(e.x / (Math.PI/2)) * (Math.PI/2);
+    e.y = Math.round(e.y / (Math.PI/2)) * (Math.PI/2);
+    e.z = Math.round(e.z / (Math.PI/2)) * (Math.PI/2);
+    cubie.rotation.copy(e);
+
+    // Actualizar índice en userData para controlar estado
+    cubie.userData.index = { ix: rx, iy: ry, iz: rz };
+  }
+
+  // ---------- Función para rotar una capa del cubo ----------
+  function rotateLayer(axis, layerIndex, direction = 1, duration = 300){
+    if (isRotating) return Promise.resolve(false); // Evitar múltiples rotaciones a la vez
+    isRotating = true;
+
+    const group = new THREE.Group(); // Grupo temporal para la rotación
+    const targetCoord = coordFromIndex(layerIndex);
+    const threshold = 0.0001; // Tolerancia para seleccionar piezas en la capa
+
+    // Añadir las piezas que están en la capa a rotar
+    cubies.forEach(c => {
+      const worldPos = new THREE.Vector3();
+      c.getWorldPosition(worldPos);
+      if (Math.abs(worldPos[axis] - targetCoord) < threshold) {
+        group.add(c);
+      }
+    });
+    cubeGroup.add(group);
+
+    const angle = (Math.PI/2) * direction; // Ángulo de 90 grados
+
+    // Animación de rotación con GSAP
+    return new Promise(resolve => {
+      const prop = { ang: 0 };
+      gsap.to(prop, {
+        ang: angle,
+        duration: duration/1000,
+        ease: "power2.inOut",
+        onUpdate: () => {
+          group.rotation[axis] = prop.ang;
+        },
+        onComplete: () => {
+          // Aplicar la transformación al mesh y volver a agregarlos al grupo principal
+          group.updateMatrixWorld(true);
+          const children = group.children.slice();
+          children.forEach(child => {
+            child.applyMatrix4(group.matrix);
+            cubeGroup.add(child);
+            snapCubieToGrid(child); // Ajustar posición y rotación al grid
+          });
+          cubeGroup.remove(group);
+          isRotating = false;
+          moveCount++;
+          document.getElementById('moves').textContent = moveCount;
+          resolve(true);
+        }
+      });
+    });
+  }
+
+  // ---------- Función para manejar las teclas pulsadas y rotar capas ----------
+  function handleKey(key, shift){
+    const dir = shift ? -1 : 1;
+    switch (key.toUpperCase()) {
+      case 'U': return rotateLayer('y', offset, dir);         // Capa superior
+      case 'D': return rotateLayer('y', -offset, -dir);       // Capa inferior
+      case 'L': return rotateLayer('x', -offset, dir);        // Capa izquierda
+      case 'R': return rotateLayer('x', offset, -dir);        // Capa derecha
+      case 'F': return rotateLayer('z', offset, -dir);        // Capa frontal
+      case 'B': return rotateLayer('z', -offset, dir);        // Capa trasera
+      case 'M': return rotateLayer('y', 0, dir);               // Capa media eje Y
+      case 'N': return rotateLayer('x', 0, dir);               // Capa media eje X
+      case 'V': return rotateLayer('z', 0, dir);               // Capa media eje Z
+      default: return Promise.resolve(false);
+    }
+  }
+
+  // Escuchar evento teclado para controlar cubo con teclas indicadas
+  window.addEventListener('keydown', (ev) => {
+    // Ignorar si se está escribiendo en input o textarea
+    if (['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) return;
+    const k = ev.key;
+    const s = ev.shiftKey;
+    handleKey(k, s);
+  });
+
+  // ---------- Función para desarmar el cubo (scramble) ----------
+  async function scramble(moves = 25) {
+    if (isRotating) return; // No hacer scramble si ya hay rotación
+    showMessage("Desarmando...");
+    const axes = ['x','y','z'];
+    for (let i=0;i<moves;i++){
+      // Elegir aleatoriamente eje, capa y dirección para rotar
+      const axis = axes[Math.floor(Math.random()*3)];
+      const layer = [-offset, 0, offset][Math.floor(Math.random()*3)];
+      const dir = Math.random()>0.5 ? 1 : -1;
+      await rotateLayer(axis, layer, dir);
+      await new Promise(r => setTimeout(r, 80)); // Pausa entre movimientos
+    }
+    hideMessage();
+  }
+
+  // ---------- Función para resetear cubo a estado original ----------
+  function resetCube(){
+    if (isRotating) return;
+    cubies.forEach(c => {
+      const init = c.userData.initialIndex;
+      c.position.set(init.ix * spacing, init.iy * spacing, init.iz * spacing);
+      c.rotation.set(0,0,0);
+      c.userData.index = { ...init };
+    });
+    moveCount = 0;
+    document.getElementById('moves').textContent = moveCount;
+    showMessage("Cubo armado");
+    setTimeout(hideMessage, 900);
+  }
+
+  // ---------- Verifica si el cubo está resuelto ----------
+  function isCubeSolved(){
+    for (const c of cubies){
+      const init = c.userData.initialIndex;
+      const cur = c.userData.index;
+      // Posición debe coincidir
+      if (init.ix !== cur.ix || init.iy !== cur.iy || init.iz !== cur.iz) return false;
+      // Rotación debe ser múltiplo de 90 y estar en 0 (sin rotar)
+      const rx = Math.round(c.rotation.x / (Math.PI/2));
+      const ry = Math.round(c.rotation.y / (Math.PI/2));
+      const rz = Math.round(c.rotation.z / (Math.PI/2));
+      if (rx !== 0 || ry !== 0 || rz !== 0) return false;
+    }
+    return true;
+  }
+
+  // ---------- Eventos para botones "Desarmar" y "Reset" ----------
+  document.getElementById('scrambleBtn').addEventListener('click', () => {
+    scramble(25);
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    resetCube();
+  });
+
+  // ---------- Mostrar mensajes en pantalla ----------
+  const messageEl = document.getElementById('message');
+  function showMessage(text){
+    messageEl.style.display = 'block';
+    messageEl.textContent = text;
+  }
+  function hideMessage(){ messageEl.style.display = 'none'; }
+
+  // ---------- Bucle de animación ----------
+  function animate(){
+    requestAnimationFrame(animate);
+    controls.update(); // Actualiza controles orbit
+
+    // Hacer que la luz direccional siga la cámara para mejor iluminación
+    dirLight.position.copy(camera.position);
+
+    // Animar estrellas moviéndolas hacia la cámara para efecto de movimiento
+    const positions = starGeometry.attributes.position.array;
+    for(let i=0; i < starCount; i++) {
+      positions[i*3 + 2] += 0.8; // Mover estrella hacia delante en Z
+      if(positions[i*3 + 2] > 5) { // Si estrella pasa la cámara, reiniciar posición atrás
+        positions[i*3] = (Math.random() - 0.5) * 100;
+        positions[i*3 + 1] = (Math.random() - 0.5) * 100;
+        positions[i*3 + 2] = -200;
+      }
+    }
+    starGeometry.attributes.position.needsUpdate = true; // Actualizar posiciones en buffer
+
+    renderer.render(scene, camera); // Renderizar escena
+
+    // Si no hay rotaciones activas y el cubo fue movido, verificar si está resuelto
+    if (!isRotating) {
+      if (moveCount > 0 && isCubeSolved()) {
+        showMessage(`¡Resuelto en ${moveCount} movimientos!`);
+        moveCount = 0;
+        document.getElementById('moves').textContent = moveCount;
+        setTimeout(hideMessage, 2500);
+      }
+    }
+  }
+
+  // ---------- Ajustar cámara y renderer al cambiar tamaño de ventana ----------
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+ 
+})();
+</script>
+</body>
+</html>
